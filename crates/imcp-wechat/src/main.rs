@@ -290,6 +290,9 @@ impl Backend {
         // One archive transaction: errors never advance a cursor or publish partial results.
         let tx = idx.db.unchecked_transaction()?;
         let mut processed = 0usize;
+        let mut inserted = 0usize;
+        let mut reset_shards = Vec::new();
+        let mut source_has_messages = false;
         for snapshot in snapshots {
             let shard = snapshot.shard_id();
             let position: Option<String> = tx
@@ -303,10 +306,28 @@ impl Backend {
                 .map(|s| s.parse::<i64>())
                 .transpose()?
                 .unwrap_or(i64::MIN);
+            // A cleared or replaced database can reuse both shard names and rowids.
+            // Validate the boundary inside the pinned snapshot, even if the new
+            // table has already grown beyond the previous high water mark.
+            if let Some(before) = position.checked_sub(1) {
+                let (boundary, rowid) = snapshot.page(&conv, before, 1)?;
+                let matches = match boundary.first() {
+                    Some(row) if rowid == position => tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1 AND conversation=?2 AND time=?3)",
+                        params![Index::message_id(row), conv, row.position.create_time],
+                        |r| r.get::<_, bool>(0),
+                    )?,
+                    _ => false,
+                };
+                if !matches {
+                    reset_shards.push(shard.to_owned());
+                    position = i64::MIN;
+                }
+            }
             loop {
                 let (batch, last) = snapshot.page(&conv, position, 128)?;
                 for message in &batch {
-                    idx.insert(message)?;
+                    inserted += usize::from(idx.insert(message)?);
                 }
                 processed += batch.len();
                 position = last;
@@ -314,6 +335,7 @@ impl Backend {
                     break;
                 }
             }
+            source_has_messages |= position != i64::MIN;
             tx.execute("INSERT INTO import_positions VALUES(?1,?2,?3,1) ON CONFLICT(conversation,shard) DO UPDATE SET position=excluded.position,done=1",
                 params![conv, shard, position.to_string()])?;
         }
@@ -326,7 +348,8 @@ impl Backend {
         tx.commit()?;
         Ok(
             json!({"conversation_id":conv,"sync_mode":"manual","snapshot_started_at":started,"last_synced_at":started,
-            "processed_messages":processed,"index_state":"ready","archive_semantics":"first_observed"}),
+            "processed_messages":processed,"inserted_messages":inserted,"reset_shards":reset_shards,
+            "source_has_messages":source_has_messages,"index_state":"ready","archive_semantics":"first_observed"}),
         )
     }
 }
@@ -482,6 +505,59 @@ mod tests {
         b.index.as_ref().unwrap().revoke("g", true).unwrap();
         b.index.as_ref().unwrap().grant("g", "群").unwrap();
         assert!(b.request("get_messages", &p).unwrap()["last_synced_at"].is_null());
+    }
+
+    #[test]
+    fn empty_source_resets_once_and_replay_deduplicates() {
+        let (_d, mut b, c) = source_fixture();
+        let p = json!({"conversation":"g"});
+        source_add(&c, 10, 100);
+        b.request("sync", &p).unwrap();
+        c.execute_batch("DELETE FROM Msg_b2f5ff47436671b6e533d8dc3614845d;")
+            .unwrap();
+        let empty = b.request("sync", &p).unwrap();
+        assert_eq!(empty["source_has_messages"], false);
+        assert_eq!(empty["reset_shards"], json!(["message_0.db"]));
+        assert_eq!(b.request("sync", &p).unwrap()["reset_shards"], json!([]));
+        source_add(&c, 1, 200);
+        source_add(&c, 10, 100);
+        let replay = b.request("sync", &p).unwrap();
+        assert_eq!(replay["processed_messages"], 2);
+        assert_eq!(replay["inserted_messages"], 1);
+        assert_eq!(replay["source_has_messages"], true);
+        assert_eq!(b.request("sync", &p).unwrap()["inserted_messages"], 0);
+    }
+
+    #[test]
+    fn reset_source_with_reused_rowids_keeps_history() {
+        let (_d, mut b, c) = source_fixture();
+        let p = json!({"conversation":"g"});
+        source_add(&c, 5505, 100);
+        b.request("sync", &p).unwrap();
+        c.execute_batch("DELETE FROM Msg_b2f5ff47436671b6e533d8dc3614845d;")
+            .unwrap();
+        source_add(&c, 1, 200);
+        c.execute_batch("UPDATE Msg_b2f5ff47436671b6e533d8dc3614845d SET server_id=9001;")
+            .unwrap();
+        let sync = b.request("sync", &p).unwrap();
+        assert_eq!(sync["processed_messages"], 1);
+        assert_eq!(sync["inserted_messages"], 1);
+        assert_eq!(sync["reset_shards"], json!(["message_0.db"]));
+        assert_eq!(b.request("sync", &p).unwrap()["processed_messages"], 0);
+        // A replacement may already have grown back past the old cursor.
+        c.execute_batch(
+            "UPDATE Msg_b2f5ff47436671b6e533d8dc3614845d SET server_id=9002,create_time=300;",
+        )
+        .unwrap();
+        source_add(&c, 2, 400);
+        assert_eq!(b.request("sync", &p).unwrap()["processed_messages"], 2);
+        assert_eq!(
+            b.request("get_messages", &p).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
     }
 
     #[test]

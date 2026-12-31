@@ -181,16 +181,20 @@ impl Index {
             .collect::<Result<Vec<_>>>()?;
         Ok(json!({"items":items}))
     }
-    pub fn insert(&self, source: &SourceMessage) -> Result<bool> {
+    pub fn message_id(source: &SourceMessage) -> String {
         let m = &source.message;
-        let id = if m.server_id != 0 {
+        if m.server_id != 0 {
             format!("{}:{}", m.talker, m.server_id)
         } else {
             format!(
                 "{}:{}:{}",
                 m.talker, source.shard_id, source.position.local_id
             )
-        };
+        }
+    }
+    pub fn insert(&self, source: &SourceMessage) -> Result<bool> {
+        let m = &source.message;
+        let id = Self::message_id(source);
         let (kind, body) = normalize(&m.content);
         let data = json!({"message_id":id,"conversation_id":m.talker,"member_id":m.sender,"create_time":m.create_time,"created_at":DateTime::from_timestamp(m.create_time,0).map(|t|t.to_rfc3339()),"sort_seq":m.sort_seq,"type":kind,"text":body,"content":m.content,"source":{"shard_id":source.shard_id,"local_id":source.position.local_id,"server_id":m.server_id}});
         // The archive preserves the first observed body, including after recall.
